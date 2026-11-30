@@ -181,7 +181,7 @@ func sunEvent(day: Date, lat: Double, lon: Double, rise: Bool) -> Date? {
 let D = UserDefaults.standard
 func def(_ k: String, _ v: Int) -> Int { D.object(forKey: k) == nil ? v : D.integer(forKey: k) }
 
-// startMin / endMin: minutes since midnight, or -1 = sun event
+// startMin / endMin: minutes since midnight, or -1 = sunset / sunrise
 var dayLevel: Int { get { def("day", 100) } set { D.set(newValue, forKey: "day") } }
 var nightLevel: Int { get { def("night", 25) } set { D.set(newValue, forKey: "night") } }
 var nightOn: Bool { get { D.bool(forKey: "nightOn") } set { D.set(newValue, forKey: "nightOn") } }
@@ -190,6 +190,12 @@ var startMin: Int { get { def("start", -1) } set { D.set(newValue, forKey: "star
 var endMin: Int { get { def("end", -1) } set { D.set(newValue, forKey: "end") } }
 var nightK: Int { get { def("nightK", 1700) } set { D.set(newValue, forKey: "nightK") } }
 var dayK: Int { get { def("dayK", 6500) } set { D.set(newValue, forKey: "dayK") } }
+var rampMin: Int { get { def("ramp", 45) } set { D.set(newValue, forKey: "ramp") } }
+var bedOn: Bool { get { D.bool(forKey: "bedOn") } set { D.set(newValue, forKey: "bedOn") } }
+var bedMin: Int { get { def("bedMin", 22 * 60) } set { D.set(newValue, forKey: "bedMin") } }
+var bedLevel: Int { get { def("bedLevel", 10) } set { D.set(newValue, forKey: "bedLevel") } }
+var bedK: Int { get { def("bedK", 1400) } set { D.set(newValue, forKey: "bedK") } }
+
 // Location for sunrise/sunset: detected once at launch and after wake (approximate, stored locally only).
 // Without a location, "Sunset" falls back to 7 PM and "Sunrise" to 7 AM.
 var hasLocation: Bool { D.object(forKey: "lat") != nil && D.object(forKey: "lon") != nil }
@@ -221,14 +227,22 @@ final class SliderView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
+struct Target { var b: Int; var k: Double; var night: Bool; var bed: Bool; var animating: Bool; var paused: Bool }
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let ddc = DDC()
     let color = Color()
     let loc = Loc()
     let sliderView = SliderView()
-    var timer: DispatchSourceTimer?
-    var level: Int { nightOn ? nightLevel : dayLevel }
+    var ticker: DispatchSourceTimer?
+    var override: Double?          // manual on/off until the next scheduled event
+    var overrideUntil: Date?
+    var pausedUntil: Date?
+    var lastB = -1
+    var lastK = -1.0
+    var cur = Target(b: 100, k: 6500, night: false, bed: false, animating: false, paused: false)
+    let cal = Calendar.current
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -240,74 +254,128 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sliderView.cslider.action = #selector(colorMoved)
 
         if D.object(forKey: "day") == nil, let c = ddc.current() { dayLevel = max(c, 30) }
-        if scheduleOn { nightOn = isNightNow() }
-        apply()
-        schedule()
-        loc.onChange = { [self] in
-            if scheduleOn { nightOn = isNightNow() }
-            apply(); schedule()
-        }
+        apply(force: true)
+        loc.onChange = { [self] in apply(force: true) }
         loc.start()
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(reload), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload), name: NSWorkspace.didWakeNotification, object: nil)
         nc.addObserver(self, selector: #selector(reload), name: .NSSystemClockDidChange, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reapplyColor), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        let wc = NSWorkspace.shared.notificationCenter
+        wc.addObserver(self, selector: #selector(reload), name: NSWorkspace.didWakeNotification, object: nil)
+        wc.addObserver(self, selector: #selector(reapplyColor), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     }
 
-    @objc func reapplyColor() { color.go(to: Double(nightOn ? nightK : dayK), fade: false) }
+    @objc func reapplyColor() { lastK = -1; apply() }
 
     @objc func reload() {
         // displays may need a moment after wake/hotplug
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
             ddc.refresh()
             loc.start()
-            if scheduleOn { nightOn = isNightNow() }
-            apply()
-            schedule()
+            apply(force: true)
         }
     }
 
-    func apply(fade: Bool = false) {
-        ddc.set(level)
-        color.go(to: Double(nightOn ? nightK : dayK), fade: fade)
-        let name = nightOn ? "moon.fill" : "sun.max"
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: "DimMachine")
-        img?.isTemplate = true
-        item.button?.image = img
-    }
-
-    // MARK: schedule
+    // MARK: schedule math
     func event(_ day: Date, start: Bool) -> Date? {
         var m = start ? startMin : endMin
         if m < 0 && !hasLocation { m = start ? 19 * 60 : 7 * 60 }
         if m < 0 { return sunEvent(day: day, lat: lat, lon: lon, rise: !start) }
-        return Calendar.current.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: day)
+        return cal.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: day)
     }
 
-    func isNightNow() -> Bool {
-        let now = Date()
-        guard let s = event(now, start: true), let e = event(now, start: false) else { return false }
-        return now >= s || now < e
-    }
-
-    func schedule() {
-        timer?.cancel(); timer = nil
-        guard scheduleOn else { return }
-        let now = Date()
-        let day = Calendar.current.date(byAdding: .day, value: 1, to: now)!
-        var evs: [(Date, Bool)] = []
-        for d in [now, day] {
-            if let s = event(d, start: true) { evs.append((s, true)) }
-            if let e = event(d, start: false) { evs.append((e, false)) }
+    func events(_ now: Date) -> [(Date, Bool)] {
+        var out: [(Date, Bool)] = []
+        for off in -1...1 {
+            let d = cal.date(byAdding: .day, value: off, to: now)!
+            if let s = event(d, start: true) { out.append((s, true)) }
+            if let e = event(d, start: false) { out.append((e, false)) }
         }
-        guard let next = evs.filter({ $0.0 > now.addingTimeInterval(1) }).min(by: { $0.0 < $1.0 }) else { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(wallDeadline: .now() + next.0.timeIntervalSinceNow, leeway: .seconds(5))
-        t.setEventHandler { [self] in nightOn = next.1; apply(fade: true); schedule() }
-        t.resume()
-        timer = t
+        return out.sorted { $0.0 < $1.0 }
+    }
+
+    func ramp(_ s: TimeInterval) -> Double {
+        let r = Double(rampMin) * 60
+        return r <= 0 ? (s >= 0 ? 1 : 0) : min(1, max(0, s / r))
+    }
+    func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+
+    func bedDate(_ now: Date) -> Date {
+        var b = cal.date(bySettingHour: bedMin / 60, minute: bedMin % 60, second: 0, of: now)!
+        if b > now { b = cal.date(byAdding: .day, value: -1, to: b)! }
+        return b
+    }
+
+    func target(_ now: Date) -> Target {
+        let evs = events(now)
+        let last = evs.last { $0.0 <= now }
+        let lastStart = evs.last { $0.1 && $0.0 <= now }?.0
+        var p = 0.0
+        var paused = false
+        if let pu = pausedUntil, now < pu { paused = true }
+        else if let o = override { p = o }
+        else if scheduleOn { if let l = last { let r = ramp(now.timeIntervalSince(l.0)); p = l.1 ? r : 1 - r } }
+        else { p = nightOn ? 1 : 0 }
+
+        var q = 0.0
+        if !paused && bedOn && p > 0 && scheduleOn, let l = last, let ls = lastStart {
+            let inNight = l.1 || now.timeIntervalSince(l.0) < Double(rampMin) * 60
+            let b = bedDate(now)
+            if inNight && b >= ls { q = ramp(now.timeIntervalSince(b)) }
+        }
+        let nb = lerp(Double(nightLevel), Double(bedLevel), q)
+        let nk = lerp(Double(nightK), Double(bedK), q)
+        let b = lerp(Double(dayLevel), nb, p)
+        let k = lerp(Double(dayK), nk, p)
+        let anim = !paused && override == nil && ((p > 0 && p < 1) || (q > 0 && q < 1))
+        return Target(b: Int(b.rounded()), k: k, night: p >= 0.5 && !paused, bed: q >= 0.5 && !paused, animating: anim, paused: paused)
+    }
+
+    func apply(fade: Bool = false, force: Bool = false) {
+        if force { lastB = -1; lastK = -1 }
+        let t = target(Date())
+        cur = t
+        if t.b != lastB { ddc.set(t.b); lastB = t.b }
+        var k = (t.k / 50).rounded() * 50
+        if k > 6400 { k = 6500 }
+        if fade || k != lastK { color.go(to: k, fade: fade); lastK = k }
+        let name = t.paused ? "pause.circle" : (t.night ? "moon.fill" : "sun.max")
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: "DimMachine")
+        img?.isTemplate = true
+        item.button?.image = img
+        scheduleTick(t)
+    }
+
+    // One timer, set only for the next moment something changes. No polling.
+    func scheduleTick(_ t: Target) {
+        ticker?.cancel(); ticker = nil
+        let now = Date()
+        var c: [Date] = []
+        if t.animating { c.append(now.addingTimeInterval(60)) }
+        if scheduleOn {
+            if let n = events(now).first(where: { $0.0 > now.addingTimeInterval(1) }) { c.append(n.0) }
+            if bedOn {
+                var b = cal.date(bySettingHour: bedMin / 60, minute: bedMin % 60, second: 0, of: now)!
+                if b <= now { b = cal.date(byAdding: .day, value: 1, to: b)! }
+                c.append(b)
+            }
+        }
+        if let pu = pausedUntil, pu > now { c.append(pu) }
+        if override != nil, let ou = overrideUntil, ou > now { c.append(ou) }
+        guard let d = c.min() else { return }
+        let s = DispatchSource.makeTimerSource(queue: .main)
+        s.schedule(wallDeadline: .now() + max(1, d.timeIntervalSinceNow + 1), leeway: .seconds(2))
+        s.setEventHandler { [self] in tick() }
+        s.resume()
+        ticker = s
+    }
+
+    func tick() {
+        let now = Date()
+        if let pu = pausedUntil, now >= pu { pausedUntil = nil }
+        if override != nil, let ou = overrideUntil, now >= ou { override = nil; overrideUntil = nil }
+        apply()
     }
 
     // MARK: UI
@@ -324,9 +392,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func sliderMenu() -> NSMenu {
         let m = NSMenu()
-        sliderView.slider.integerValue = level
-        sliderView.label.stringValue = "\(level)%"
-        let k = nightOn ? nightK : dayK
+        let t = target(Date()); cur = t
+        sliderView.slider.integerValue = t.b
+        sliderView.label.stringValue = "\(t.b)%"
+        var k = Int((t.k / 50).rounded()) * 50
+        if k > 6400 { k = 6500 }
         sliderView.cslider.integerValue = k
         sliderView.clabel.stringValue = k >= 6500 ? "Off" : "\(k)K"
         let i = NSMenuItem(); i.view = sliderView
@@ -340,23 +410,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func sliderMoved(_ s: NSSlider) {
         let v = s.integerValue
-        if nightOn { nightLevel = v } else { dayLevel = v }
+        if cur.bed { bedLevel = v } else if cur.night { nightLevel = v } else { dayLevel = v }
         sliderView.label.stringValue = "\(v)%"
-        ddc.set(v)
+        ddc.set(v); lastB = v
     }
 
     @objc func colorMoved(_ s: NSSlider) {
         var v = Int((s.doubleValue / 50).rounded()) * 50
         if v > 6400 { v = 6500 }
-        if nightOn { nightK = v } else { dayK = v }
+        if cur.bed { bedK = v } else if cur.night { nightK = v } else { dayK = v }
         sliderView.clabel.stringValue = v >= 6500 ? "Off" : "\(v)K"
-        color.go(to: Double(v), fade: false)
+        color.go(to: Double(v), fade: false); lastK = Double(v)
     }
 
     func mi(_ t: String, _ a: Selector?, on: Bool = false, tag: Int = 0) -> NSMenuItem {
         let i = NSMenuItem(title: t, action: a, keyEquivalent: "")
         i.target = self; i.state = on ? .on : .off; i.tag = tag
         return i
+    }
+
+    func sub(_ title: String, _ m: NSMenu) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.submenu = m; return i
     }
 
     func fmt(_ m: Int) -> String {
@@ -366,33 +440,48 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func optionsMenu() -> NSMenu {
         let m = NSMenu()
-        m.addItem(mi(nightOn ? "Turn Night Dimming Off" : "Turn Night Dimming On", #selector(toggleNight)))
+        let t = target(Date()); cur = t
+        m.addItem(mi(t.night ? "Turn Night Dimming Off" : "Turn Night Dimming On", #selector(toggleNight)))
+        m.addItem(mi(t.paused ? "Resume" : "Pause for 1 Hour", #selector(togglePause)))
         m.addItem(.separator())
         m.addItem(mi("Auto Schedule", #selector(toggleSched), on: scheduleOn))
 
         let st = NSMenu()
         st.addItem(mi("Sunset", #selector(setStart(_:)), on: startMin < 0, tag: -1))
         for h in [17, 18, 19, 20, 21] { st.addItem(mi(fmt(h * 60), #selector(setStart(_:)), on: startMin == h * 60, tag: h * 60)) }
-        let stI = NSMenuItem(title: "Dim at", action: nil, keyEquivalent: ""); stI.submenu = st
-        m.addItem(stI)
+        m.addItem(sub("Dim at", st))
 
         let en = NSMenu()
         en.addItem(mi("Sunrise", #selector(setEnd(_:)), on: endMin < 0, tag: -1))
-        for t in [6 * 60, 7 * 60, 8 * 60, 9 * 60 + 30, 11 * 60] { en.addItem(mi(fmt(t), #selector(setEnd(_:)), on: endMin == t, tag: t)) }
-        let enI = NSMenuItem(title: "Restore at", action: nil, keyEquivalent: ""); enI.submenu = en
-        m.addItem(enI)
+        for v in [6 * 60, 7 * 60, 8 * 60, 9 * 60 + 30, 11 * 60] { en.addItem(mi(fmt(v), #selector(setEnd(_:)), on: endMin == v, tag: v)) }
+        m.addItem(sub("Restore at", en))
+
+        let rm = NSMenu()
+        for v in [0, 15, 30, 45, 60, 90] { rm.addItem(mi(v == 0 ? "Instant" : "\(v) min", #selector(setRamp(_:)), on: rampMin == v, tag: v)) }
+        m.addItem(sub("Fade duration", rm))
 
         let lv = NSMenu()
         for v in [5, 10, 15, 20, 25, 30, 40, 50] { lv.addItem(mi("\(v)%", #selector(setNightLevel(_:)), on: nightLevel == v, tag: v)) }
-        let lvI = NSMenuItem(title: "Night brightness", action: nil, keyEquivalent: ""); lvI.submenu = lv
-        m.addItem(lvI)
+        m.addItem(sub("Night brightness", lv))
 
         let kk = NSMenu()
         for v in [6500, 3400, 2700, 2300, 1900, 1700, 1400, 1200] {
             kk.addItem(mi(v >= 6500 ? "Off" : "\(v)K", #selector(setNightK(_:)), on: nightK == v, tag: v))
         }
-        let kkI = NSMenuItem(title: "Night warmth", action: nil, keyEquivalent: ""); kkI.submenu = kk
-        m.addItem(kkI)
+        m.addItem(sub("Night warmth", kk))
+
+        let bd = NSMenu()
+        bd.addItem(mi("Enabled", #selector(toggleBed), on: bedOn))
+        let bt = NSMenu()
+        for v in [21 * 60, 22 * 60, 23 * 60, 0] { bt.addItem(mi(fmt(v), #selector(setBedMin(_:)), on: bedMin == v, tag: v)) }
+        bd.addItem(sub("Starts at", bt))
+        let bl = NSMenu()
+        for v in [3, 5, 10, 15, 20] { bl.addItem(mi("\(v)%", #selector(setBedLevel(_:)), on: bedLevel == v, tag: v)) }
+        bd.addItem(sub("Brightness", bl))
+        let bk = NSMenu()
+        for v in [1700, 1400, 1200] { bk.addItem(mi("\(v)K", #selector(setBedK(_:)), on: bedK == v, tag: v)) }
+        bd.addItem(sub("Warmth", bk))
+        m.addItem(sub("Bedtime step", bd))
 
         m.addItem(.separator())
         m.addItem(mi("Launch at Login", #selector(toggleLogin), on: SMAppService.mainApp.status == .enabled))
@@ -401,13 +490,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return m
     }
 
-    @objc func setNightK(_ s: NSMenuItem) { nightK = s.tag; apply() }
-    @objc func toggleNight() { nightOn.toggle(); apply(fade: true) }
-    @objc func toggleSched() { scheduleOn.toggle(); if scheduleOn { nightOn = isNightNow(); apply() }; schedule() }
-    @objc func setStart(_ s: NSMenuItem) { startMin = s.tag; if scheduleOn { nightOn = isNightNow(); apply() }; schedule() }
-    @objc func setEnd(_ s: NSMenuItem) { endMin = s.tag; if scheduleOn { nightOn = isNightNow(); apply() }; schedule() }
+    @objc func toggleNight() {
+        let want = !cur.night
+        nightOn = want
+        override = want ? 1 : 0
+        overrideUntil = scheduleOn ? events(Date()).first(where: { $0.0 > Date().addingTimeInterval(1) })?.0 : nil
+        pausedUntil = nil
+        apply(fade: true)
+    }
+    @objc func togglePause() {
+        pausedUntil = cur.paused ? nil : Date().addingTimeInterval(3600)
+        apply(fade: true)
+    }
+    @objc func toggleSched() { scheduleOn.toggle(); override = nil; overrideUntil = nil; apply() }
+    @objc func setStart(_ s: NSMenuItem) { startMin = s.tag; override = nil; apply() }
+    @objc func setEnd(_ s: NSMenuItem) { endMin = s.tag; override = nil; apply() }
+    @objc func setRamp(_ s: NSMenuItem) { rampMin = s.tag; apply() }
     @objc func setNightLevel(_ s: NSMenuItem) { nightLevel = s.tag; apply() }
-    @objc func rescan() { ddc.refresh(); apply() }
+    @objc func setNightK(_ s: NSMenuItem) { nightK = s.tag; apply() }
+    @objc func toggleBed() { bedOn.toggle(); apply() }
+    @objc func setBedMin(_ s: NSMenuItem) { bedMin = s.tag; apply() }
+    @objc func setBedLevel(_ s: NSMenuItem) { bedLevel = s.tag; apply() }
+    @objc func setBedK(_ s: NSMenuItem) { bedK = s.tag; apply() }
+    @objc func rescan() { ddc.refresh(); apply(force: true) }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func toggleLogin() {
         do {

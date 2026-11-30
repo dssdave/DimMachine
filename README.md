@@ -2,15 +2,17 @@
 
 A tiny macOS menu bar app that dims and warms your screens at sunset. Built because I wanted my external monitors dark at night and found the existing apps bloated.
 
-- About 30 MB of memory (Activity Monitor), 0% CPU when idle. One timer, no polling.
+- About 30 MB of memory (Activity Monitor), 0% CPU when idle. One timer set for the next change, no polling (a once-a-minute step only while fading).
 - Brightness for **external monitors** over DDC (Apple Silicon).
 - Warm color (blue light reduction) on **all** displays, like f.lux.
-- Dims at sunset, restores at sunrise, or at times you pick.
+- Dims at sunset, restores at sunrise, or at times you pick, with a gradual fade (default 45 min).
+- Pause button (1 hour) for color-sensitive work.
+- Optional bedtime step: even dimmer and warmer after a time you choose.
 
 ## Use
 
 - **Left click:** brightness slider and warmth slider.
-- **Right click:** night dimming on/off, auto schedule, dim and restore times, night brightness, night warmth, launch at login, rescan displays, quit.
+- **Right click:** night dimming on/off, pause for 1 hour, auto schedule, dim and restore times, fade duration, night brightness, night warmth, bedtime step, launch at login, rescan displays, quit.
 
 The sliders edit the night values while night mode is on, and the day values otherwise.
 
