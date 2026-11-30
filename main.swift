@@ -1,6 +1,7 @@
 import Cocoa
 import IOKit
 import ServiceManagement
+import CoreLocation
 
 // MARK: - DDC (Apple Silicon, IOAVService)
 
@@ -117,6 +118,33 @@ final class Color {
     }
 }
 
+// MARK: - Location (one-shot, approximate, stored locally)
+
+final class Loc: NSObject, CLLocationManagerDelegate {
+    let mgr = CLLocationManager()
+    var onChange: (() -> Void)?
+
+    func start() {
+        mgr.delegate = self
+        mgr.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        if mgr.authorizationStatus == .notDetermined { mgr.requestWhenInUseAuthorization() }
+        else { mgr.requestLocation() }
+    }
+
+    func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
+        if m.authorizationStatus == .authorizedAlways { m.requestLocation() }
+    }
+
+    func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
+        guard let c = locs.last?.coordinate else { return }
+        let moved = !hasLocation || abs(c.latitude - lat) > 0.5 || abs(c.longitude - lon) > 0.5
+        D.set(c.latitude, forKey: "lat"); D.set(c.longitude, forKey: "lon")
+        if moved { onChange?() }
+    }
+
+    func locationManager(_ m: CLLocationManager, didFailWithError error: Error) {}
+}
+
 // MARK: - Sun times (NOAA / Almanac algorithm)
 
 func sunEvent(day: Date, lat: Double, lon: Double, rise: Bool) -> Date? {
@@ -162,9 +190,7 @@ var startMin: Int { get { def("start", -1) } set { D.set(newValue, forKey: "star
 var endMin: Int { get { def("end", -1) } set { D.set(newValue, forKey: "end") } }
 var nightK: Int { get { def("nightK", 1700) } set { D.set(newValue, forKey: "nightK") } }
 var dayK: Int { get { def("dayK", 6500) } set { D.set(newValue, forKey: "dayK") } }
-// Location for sunrise/sunset. Set once with:
-//   defaults write co.getcashflow.dimmachine lat -float 40.7
-//   defaults write co.getcashflow.dimmachine lon -float -74.0
+// Location for sunrise/sunset: detected once at launch and after wake (approximate, stored locally only).
 // Without a location, "Sunset" falls back to 7 PM and "Sunrise" to 7 AM.
 var hasLocation: Bool { D.object(forKey: "lat") != nil && D.object(forKey: "lon") != nil }
 var lat: Double { D.double(forKey: "lat") }
@@ -199,6 +225,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let ddc = DDC()
     let color = Color()
+    let loc = Loc()
     let sliderView = SliderView()
     var timer: DispatchSourceTimer?
     var level: Int { nightOn ? nightLevel : dayLevel }
@@ -216,6 +243,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if scheduleOn { nightOn = isNightNow() }
         apply()
         schedule()
+        loc.onChange = { [self] in
+            if scheduleOn { nightOn = isNightNow() }
+            apply(); schedule()
+        }
+        loc.start()
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(reload), name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -230,6 +262,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // displays may need a moment after wake/hotplug
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
             ddc.refresh()
+            loc.start()
             if scheduleOn { nightOn = isNightNow() }
             apply()
             schedule()

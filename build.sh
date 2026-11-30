@@ -16,6 +16,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
+<key>NSLocationUsageDescription</key><string>DimMachine uses your approximate location only to calculate sunrise and sunset. It is never sent anywhere.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>DimMachine uses your approximate location only to calculate sunrise and sunset. It is never sent anywhere.</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST

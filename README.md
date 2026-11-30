@@ -2,7 +2,7 @@
 
 A tiny macOS menu bar app that dims and warms your screens at sunset. Built because I wanted my external monitors dark at night and found the existing apps bloated.
 
-- About 9 MB of RAM, 0% CPU when idle. One timer, no polling.
+- About 30 MB of memory (Activity Monitor), 0% CPU when idle. One timer, no polling.
 - Brightness for **external monitors** over DDC (Apple Silicon).
 - Warm color (blue light reduction) on **all** displays, like f.lux.
 - Dims at sunset, restores at sunrise, or at times you pick.
@@ -26,16 +26,9 @@ cd DimMachine
 
 The app lands in `~/Applications/DimMachine.app`. Tick "Launch at Login" in the right-click menu.
 
-## Set your location (for sunrise and sunset)
+## Location
 
-Nothing is sent anywhere. Set your coordinates once:
-
-```
-defaults write co.getcashflow.dimmachine lat -float 40.7
-defaults write co.getcashflow.dimmachine lon -float -74.0
-```
-
-Without it, "Sunset" falls back to 7 PM and "Sunrise" to 7 AM.
+DimMachine asks for macOS location permission once, only to calculate sunrise and sunset. It takes one approximate reading at launch and after wake, stores it on your Mac, and sends it nowhere. If you decline, "Sunset" falls back to 7 PM and "Sunrise" to 7 AM (or pick fixed times in the right-click menu).
 
 ## Notes
 
