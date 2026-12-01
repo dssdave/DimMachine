@@ -9,6 +9,8 @@ APP="$OUT/DimMachine.app"
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -target arm64-apple-macos13.0 -o "$APP/Contents/MacOS/DimMachine" main.swift
 cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"
+cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --options runtime --timestamp --entitlements DimMachine.entitlements --sign "$SIGN_ID" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 ditto -c -k --keepParent "$APP" "$OUT/submit.zip"
