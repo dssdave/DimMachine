@@ -32,6 +32,10 @@ The app lands in `~/Applications/DimMachine.app`. Tick "Launch at Login" in the 
 
 DimMachine asks for macOS location permission once, only to calculate sunrise and sunset. It takes one approximate reading at launch and after wake, stores it on your Mac, and sends it nowhere. If you decline, "Sunset" falls back to 7 PM and "Sunrise" to 7 AM (or pick fixed times in the right-click menu).
 
+## Releasing a signed build
+
+`release.sh` builds a Developer ID signed, notarized zip. It needs your own `SIGN_ID`, and an App Store Connect API key (`ASC_KEY_PATH`, `ASC_KEY_ID`, `ASC_ISSUER`) for notarization.
+
 ## Notes
 
 - Your monitor must have DDC/CI enabled (check its on-screen menu). Some docks and adapters block DDC.
