@@ -12,7 +12,7 @@ A tiny macOS menu bar app that dims and warms your screens at sunset. Built beca
 ## Use
 
 - **Left click:** brightness slider and warmth slider.
-- **Right click:** night dimming on/off, pause for 1 hour, auto schedule, dim and restore times, fade duration, night brightness, night warmth, bedtime step, software dimming per monitor, launch at login, rescan displays, quit.
+- **Right click:** night dimming on/off, pause for 1 hour, auto schedule, dim and restore times, fade duration, night brightness, night warmth, match warmth per display, bedtime step, software dimming per monitor, launch at login, rescan displays, quit.
 
 The sliders edit the night values while night mode is on, and the day values otherwise.
 

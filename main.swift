@@ -20,7 +20,7 @@ final class DDC {
     private let read: IOFn?
     /// External displays dimmed in software (gamma) instead of DDC. Some monitors (e.g. LG UltraFine) ignore DDC brightness.
     private(set) var softIDs: [CGDirectDisplayID] = []
-    private(set) var externals: [(name: String, key: String, soft: Bool)] = []
+    private(set) var externals: [(name: String, key: String, soft: Bool, display: CGDirectDisplayID?)] = []
 
     init() {
         let h = dlopen(nil, RTLD_NOW)
@@ -105,7 +105,7 @@ final class DDC {
     func reloadSoft() {
         let all = q.sync { services }
         softIDs = all.filter { isSoft($0) }.compactMap { $0.display }
-        externals = all.map { (name: $0.name, key: $0.key, soft: isSoft($0)) }
+        externals = all.map { (name: $0.name, key: $0.key, soft: isSoft($0), display: $0.display) }
     }
 
     func setSoft(key: String, _ on: Bool) { D.set(on, forKey: "soft." + key); reloadSoft() }
@@ -156,6 +156,7 @@ final class DDC {
 final class Color {
     var current = 6500.0
     var timer: DispatchSourceTimer?
+    var trim: [CGDirectDisplayID: Double] = [:]   // per-display warmth correction in K
     var soft = Set<CGDirectDisplayID>()   // displays dimmed in software (no DDC)
     var bright: Float = 1
 
@@ -180,8 +181,8 @@ final class Color {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &n)
-        let (r, g, b) = rgb(k)
         for i in 0..<Int(n) {
+            let (r, g, b) = rgb(min(6500, max(1000, k + (trim[ids[i]] ?? 0))))
             let m: Float = soft.contains(ids[i]) ? bright : 1
             CGSetDisplayTransferByFormula(ids[i], 0, r * m, 1, 0, g * m, 1, 0, b * m, 1)
         }
@@ -422,6 +423,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if force { lastB = -1; lastK = -1 }
         let t = target(Date())
         cur = t
+        loadTrim()
         if t.b != lastB { ddc.set(t.b); color.setBrightness(t.b, soft: ddc.softIDs); lastB = t.b }
         var k = (t.k / 50).rounded() * 50
         if k > 6400 { k = 6500 }
@@ -431,6 +433,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         img?.isTemplate = true
         item.button?.image = img
         scheduleTick(t)
+    }
+
+    func loadTrim() {
+        var t: [CGDirectDisplayID: Double] = [:]
+        for e in ddc.externals { if let d = e.display { t[d] = Double(def("trim." + e.key, 0)) } }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(16, &ids, &n)
+        for i in 0..<Int(n) where CGDisplayIsBuiltin(ids[i]) != 0 { t[ids[i]] = Double(def("trim.builtin", 0)) }
+        color.trim = t
     }
 
     // One timer, set only for the next moment something changes. No polling.
@@ -556,6 +568,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         m.addItem(sub("Night warmth", kk))
 
+        let mw = NSMenu()
+        var devs: [(String, String)] = [("Built-in display", "builtin")]
+        devs += ddc.externals.map { ($0.name, $0.key) }
+        for (name, key) in devs {
+            let om = NSMenu()
+            for off in [-600, -400, -200, 0, 200, 400, 600] {
+                let label = off == 0 ? "Default" : (off < 0 ? "Warmer \(-off)K" : "Cooler \(off)K")
+                let it = mi(label, #selector(setTrim(_:)), on: def("trim." + key, 0) == off)
+                it.representedObject = [key, off] as [Any]
+                om.addItem(it)
+            }
+            mw.addItem(sub(name, om))
+        }
+        m.addItem(sub("Match warmth", mw))
+
         let bd = NSMenu()
         bd.addItem(mi("Enabled", #selector(toggleBed), on: bedOn))
         let bt = NSMenu()
@@ -604,6 +631,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func setBedMin(_ s: NSMenuItem) { bedMin = s.tag; apply() }
     @objc func setBedLevel(_ s: NSMenuItem) { bedLevel = s.tag; apply() }
     @objc func setBedK(_ s: NSMenuItem) { bedK = s.tag; apply() }
+    @objc func setTrim(_ s: NSMenuItem) {
+        guard let a = s.representedObject as? [Any], let key = a[0] as? String, let off = a[1] as? Int else { return }
+        D.set(off, forKey: "trim." + key)
+        lastK = -1
+        apply()
+    }
     @objc func toggleSoft(_ s: NSMenuItem) {
         let e = ddc.externals[s.tag]
         ddc.setSoft(key: e.key, !e.soft)
