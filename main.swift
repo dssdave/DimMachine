@@ -8,14 +8,19 @@ import CoreLocation
 typealias CreateFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
 typealias IOFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
 
+struct Svc { let ref: CFTypeRef; let display: CGDirectDisplayID?; let key: String; let name: String }
+
 final class DDC {
     private let q = DispatchQueue(label: "ddc")
     private let lock = NSLock()
     private var pending: Int?
-    private var services: [CFTypeRef] = []
+    private var services: [Svc] = []
     private let create: CreateFn?
     private let write: IOFn?
     private let read: IOFn?
+    /// External displays dimmed in software (gamma) instead of DDC. Some monitors (e.g. LG UltraFine) ignore DDC brightness.
+    private(set) var softIDs: [CGDirectDisplayID] = []
+    private(set) var externals: [(name: String, key: String, soft: Bool)] = []
 
     init() {
         let h = dlopen(nil, RTLD_NOW)
@@ -25,20 +30,85 @@ final class DDC {
         refresh()
     }
 
+    private func path(_ s: io_registry_entry_t) -> String {
+        var p = [CChar](repeating: 0, count: 512)
+        IORegistryEntryGetPath(s, kIOServicePlane, &p)
+        return String(cString: p)
+    }
+
+    private func dispIndex(_ p: String) -> Int {
+        guard let r = p.range(of: "dispext") else { return -1 }
+        return Int(p[r.upperBound...].prefix { $0.isNumber }) ?? -1
+    }
+
+    /// Maps "dispextN" registry nodes to CoreGraphics display IDs via the EDID vendor/product.
+    private func displayMap() -> [Int: (CGDirectDisplayID, String)] {
+        var out: [Int: (CGDirectDisplayID, String)] = [:]
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(16, &ids, &n)
+        var used = Set<CGDirectDisplayID>()
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"), &it) == KERN_SUCCESS else { return out }
+        while case let s = IOIteratorNext(it), s != 0 {
+            let p = path(s)
+            if p.contains("dispext"),
+               let uuid = IORegistryEntryCreateCFProperty(s, "EDID UUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+               uuid.count >= 8 {
+                let vendor = UInt32(uuid.prefix(4), radix: 16) ?? 0
+                let model = UInt32(uuid.dropFirst(4).prefix(4), radix: 16) ?? 0
+                let swapped = ((model & 0xFF) << 8) | (model >> 8)   // CoreGraphics reports the product ID byte-swapped
+                for i in 0..<Int(n) where !used.contains(ids[i]) && CGDisplayVendorNumber(ids[i]) == vendor
+                    && (CGDisplayModelNumber(ids[i]) == model || CGDisplayModelNumber(ids[i]) == swapped) {
+                    out[dispIndex(p)] = (ids[i], String(uuid.prefix(8))); used.insert(ids[i]); break
+                }
+            }
+            IOObjectRelease(s)
+        }
+        IOObjectRelease(it)
+        return out
+    }
+
+    private func screenName(_ id: CGDirectDisplayID) -> String {
+        for sc in NSScreen.screens {
+            if let n = sc.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID, n == id { return sc.localizedName }
+        }
+        return "Display \(id)"
+    }
+
+    private func isSoft(_ s: Svc) -> Bool {
+        guard s.display != nil else { return false }
+        if let v = D.object(forKey: "soft." + s.key) as? Bool { return v }
+        return s.name.uppercased().contains("ULTRAFINE")   // known to ignore DDC brightness
+    }
+
     func refresh() {
         guard let create = create else { return }
-        var found: [CFTypeRef] = []
+        let map = displayMap()
+        var found: [Svc] = []
         var it: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &it) == KERN_SUCCESS else { return }
         while case let s = IOIteratorNext(it), s != 0 {
             let loc = IORegistryEntrySearchCFProperty(s, kIOServicePlane, "Location" as CFString,
                                                       kCFAllocatorDefault, IOOptionBits(kIORegistryIterateRecursively)) as? String
-            if loc == "External", let svc = create(kCFAllocatorDefault, s)?.takeRetainedValue() { found.append(svc) }
+            if loc == "External", let svc = create(kCFAllocatorDefault, s)?.takeRetainedValue() {
+                let m = map[dispIndex(path(s))]
+                found.append(Svc(ref: svc, display: m?.0, key: m?.1 ?? "unknown", name: m.map { screenName($0.0) } ?? "External display"))
+            }
             IOObjectRelease(s)
         }
         IOObjectRelease(it)
         q.sync { services = found }
+        reloadSoft()
     }
+
+    func reloadSoft() {
+        let all = q.sync { services }
+        softIDs = all.filter { isSoft($0) }.compactMap { $0.display }
+        externals = all.map { (name: $0.name, key: $0.key, soft: isSoft($0)) }
+    }
+
+    func setSoft(key: String, _ on: Bool) { D.set(on, forKey: "soft." + key); reloadSoft() }
 
     var count: Int { q.sync { services.count } }
 
@@ -51,27 +121,32 @@ final class DDC {
             guard let v = p, let write = write else { return }
             var b: [UInt8] = [0x84, 0x03, 0x10, UInt8(v >> 8), UInt8(v & 0xFF)]
             b.append(checksum(b))
-            for s in services {
+            for s in services where !isSoft(s) {
                 for _ in 0..<2 {
-                    _ = b.withUnsafeMutableBytes { write(s, 0x37, 0x51, $0.baseAddress!, 6) }
+                    _ = b.withUnsafeMutableBytes { write(s.ref, 0x37, 0x51, $0.baseAddress!, 6) }
                     usleep(12_000)
                 }
             }
         }
     }
 
+    /// Best-effort read of the current hardware brightness (some monitors never answer reads).
     func current() -> Int? {
         q.sync {
-            guard let s = services.first, let write = write, let read = read else { return nil }
-            var req: [UInt8] = [0x82, 0x01, 0x10]
-            req.append(checksum(req))
-            _ = req.withUnsafeMutableBytes { write(s, 0x37, 0x51, $0.baseAddress!, 4) }
-            usleep(60_000)
-            var r = [UInt8](repeating: 0, count: 12)
-            let rc = r.withUnsafeMutableBytes { read(s, 0x37, 0x51, $0.baseAddress!, 12) }
-            guard rc == KERN_SUCCESS else { return nil }
-            let cur = Int(r[8]) << 8 | Int(r[9])
-            return cur <= 100 ? cur : nil
+            guard let write = write, let read = read else { return nil }
+            for s in services where !isSoft(s) {
+                var req: [UInt8] = [0x82, 0x01, 0x10]
+                req.append(checksum(req))
+                _ = req.withUnsafeMutableBytes { write(s.ref, 0x37, 0x51, $0.baseAddress!, 4) }
+                usleep(100_000)
+                var r = [UInt8](repeating: 0, count: 12)
+                let rc = r.withUnsafeMutableBytes { read(s.ref, 0x37, 0x51, $0.baseAddress!, 12) }
+                if rc == KERN_SUCCESS && r[2] == 0x02 && r[4] == 0x10 && r[7] > 0 {
+                    let cur = Int(r[8]) << 8 | Int(r[9])
+                    if cur <= 100 { return cur }
+                }
+            }
+            return nil
         }
     }
 }
@@ -81,6 +156,14 @@ final class DDC {
 final class Color {
     var current = 6500.0
     var timer: DispatchSourceTimer?
+    var soft = Set<CGDirectDisplayID>()   // displays dimmed in software (no DDC)
+    var bright: Float = 1
+
+    func setBrightness(_ b: Int, soft ids: [CGDirectDisplayID]) {
+        soft = Set(ids)
+        bright = Float(pow(Double(max(5, min(100, b))) / 100, 1 / 2.2))
+        show(current)
+    }
 
     func rgb(_ k: Double) -> (Float, Float, Float) {
         let t = k / 100
@@ -93,12 +176,15 @@ final class Color {
 
     func show(_ k: Double) {
         current = k
-        if k >= 6500 { CGDisplayRestoreColorSyncSettings(); return }
+        if k >= 6500 && (soft.isEmpty || bright >= 0.999) { CGDisplayRestoreColorSyncSettings(); return }
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &n)
         let (r, g, b) = rgb(k)
-        for i in 0..<Int(n) { CGSetDisplayTransferByFormula(ids[i], 0, r, 1, 0, g, 1, 0, b, 1) }
+        for i in 0..<Int(n) {
+            let m: Float = soft.contains(ids[i]) ? bright : 1
+            CGSetDisplayTransferByFormula(ids[i], 0, r * m, 1, 0, g * m, 1, 0, b * m, 1)
+        }
     }
 
     func go(to target: Double, fade: Bool) {
@@ -183,7 +269,7 @@ func def(_ k: String, _ v: Int) -> Int { D.object(forKey: k) == nil ? v : D.inte
 
 // startMin / endMin: minutes since midnight, or -1 = sunset / sunrise
 var dayLevel: Int { get { def("day", 100) } set { D.set(newValue, forKey: "day") } }
-var nightLevel: Int { get { def("night", 25) } set { D.set(newValue, forKey: "night") } }
+var nightLevel: Int { get { def("night", 50) } set { D.set(newValue, forKey: "night") } }
 var nightOn: Bool { get { D.bool(forKey: "nightOn") } set { D.set(newValue, forKey: "nightOn") } }
 var scheduleOn: Bool { get { D.object(forKey: "sched") == nil ? true : D.bool(forKey: "sched") } set { D.set(newValue, forKey: "sched") } }
 var startMin: Int { get { def("start", -1) } set { D.set(newValue, forKey: "start") } }
@@ -253,7 +339,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sliderView.cslider.target = self
         sliderView.cslider.action = #selector(colorMoved)
 
-        if D.object(forKey: "day") == nil, let c = ddc.current() { dayLevel = max(c, 30) }
+        if D.object(forKey: "day") == nil { dayLevel = max(ddc.current() ?? 100, 50) }
         apply(force: true)
         loc.onChange = { [self] in apply(force: true) }
         loc.start()
@@ -336,7 +422,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if force { lastB = -1; lastK = -1 }
         let t = target(Date())
         cur = t
-        if t.b != lastB { ddc.set(t.b); lastB = t.b }
+        if t.b != lastB { ddc.set(t.b); color.setBrightness(t.b, soft: ddc.softIDs); lastB = t.b }
         var k = (t.k / 50).rounded() * 50
         if k > 6400 { k = 6500 }
         if fade || k != lastK { color.go(to: k, fade: fade); lastK = k }
@@ -412,7 +498,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let v = s.integerValue
         if cur.bed { bedLevel = v } else if cur.night { nightLevel = v } else { dayLevel = v }
         sliderView.label.stringValue = "\(v)%"
-        ddc.set(v); lastB = v
+        ddc.set(v); color.setBrightness(v, soft: ddc.softIDs); lastB = v
     }
 
     @objc func colorMoved(_ s: NSSlider) {
@@ -483,6 +569,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bd.addItem(sub("Warmth", bk))
         m.addItem(sub("Bedtime step", bd))
 
+        if !ddc.externals.isEmpty {
+            let sd = NSMenu()
+            for (i, e) in ddc.externals.enumerated() { sd.addItem(mi(e.name, #selector(toggleSoft(_:)), on: e.soft, tag: i)) }
+            m.addItem(sub("Software dimming", sd))
+        }
+
         m.addItem(.separator())
         m.addItem(mi("Launch at Login", #selector(toggleLogin), on: SMAppService.mainApp.status == .enabled))
         m.addItem(mi("Rescan Displays", #selector(rescan)))
@@ -512,6 +604,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func setBedMin(_ s: NSMenuItem) { bedMin = s.tag; apply() }
     @objc func setBedLevel(_ s: NSMenuItem) { bedLevel = s.tag; apply() }
     @objc func setBedK(_ s: NSMenuItem) { bedK = s.tag; apply() }
+    @objc func toggleSoft(_ s: NSMenuItem) {
+        let e = ddc.externals[s.tag]
+        ddc.setSoft(key: e.key, !e.soft)
+        apply(force: true)
+    }
     @objc func rescan() { ddc.refresh(); apply(force: true) }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func toggleLogin() {
