@@ -79,7 +79,7 @@ final class DDC {
     private func isSoft(_ s: Svc) -> Bool {
         guard s.display != nil else { return false }
         if let v = D.object(forKey: "soft." + s.key) as? Bool { return v }
-        return s.name.uppercased().contains("ULTRAFINE")   // known to ignore DDC brightness
+        return false   // opt-in per monitor: some displays (e.g. LG UltraFine) ignore DDC brightness
     }
 
     func refresh() {
